@@ -52830,15 +52830,15 @@ const key = 'academy21-v2', fresh = { version: 2, goal: 5, last: 0, light: false
 function migrate(data) {
     if (![1, 2].includes(data.version))
         throw Error();
-    return { ...fresh, ...data, version: 2 };
+    return { ...JSON.parse(JSON.stringify(fresh)), ...data, version: 2 };
 }
-let s = { ...fresh }, extra = [];
+let s = migrate(fresh), extra = [], loaded = false;
 try {
     extra = JSON.parse(localStorage.getItem('academy-packs') || '[]');
     let raw = localStorage.getItem(key) || localStorage.getItem('academy21-v1');
     if (raw) {
         s = migrate(JSON.parse(raw));
-        localStorage.setItem(key, JSON.stringify(s));
+        loaded = true;
     }
 }
 catch { }
@@ -52868,7 +52868,47 @@ const last = (id) => s.answers.find(a => a.id === id);
 const misses = () => qs.filter(q => last(q.id)?.ok === false);
 const due = () => qs.filter(q => s.interval[q.id]?.date <= day());
 const solved = id => s.reviews.some(a => a.id === id && a.score >= 70);
-const completed = (id) => { let l = L[id], passed = l.questions.filter(q => last(q.id)?.ok).length; return passed >= Math.max(Math.min(6, l.questions.length), Math.ceil(.8 * l.questions.length)) && l.tasks.filter(t => solved(t.id)).length >= Math.ceil(l.tasks.length * .6); };
+const legacyCompleted = (id) => { let l = L[id], passed = l.questions.filter(q => last(q.id)?.ok).length; return passed >= Math.max(Math.min(6, l.questions.length), Math.ceil(.8 * l.questions.length)) && l.tasks.filter(t => solved(t.id)).length >= Math.ceil(l.tasks.length * .6); };
+
+const el = React.createElement;
+function upgradeProgress(data) {
+    data.lessonPass ??= 80;
+    if (!data.completions) {
+        data.completions = {};
+        for (const l of lessons) if (legacyCompleted(l.id)) data.completions[l.id] = 'legacy';
+    }
+}
+const upgrading = !s.completions;
+upgradeProgress(s);
+if (loaded && upgrading) {
+    try { localStorage.setItem(key, JSON.stringify(s)); }
+    catch { setTimeout(() => notify('Не удалось сохранить. Экспортируй прогресс.'), 0); }
+}
+const completed = id => !!s.completions[id];
+function setCompletion(l, kind) {
+    if (kind) s.completions[l.id] = kind;
+    else delete s.completions[l.id];
+    save();
+}
+function creditTest(l, rows, expected) {
+    if (!l || !expected || rows.length !== expected || rows.filter(r => r.ok).length * 100 < s.lessonPass * expected) return;
+    s.completions[l.id] = 'auto';
+    notify('Урок успешно пройден');
+}
+function moduleProgress(m) {
+    const group = list(m), count = group.filter(l => completed(l.id)).length;
+    return count + ' / ' + group.length + ' · ' + pct(count, group.length);
+}
+function progressSummary(full = true) {
+    const manual = lessons.filter(l => isManual(l)).length;
+    const total = lessons.filter(l => completed(l.id)).length;
+    return el('div', {className:'line flex-wrap mt-4'},
+        [...(full ? ['Курс · '+pct(total,lessons.length), 'Верных ответов · '+stat(s.answers)] : []),
+         'Автоматически · '+(total-manual), 'Вручную · '+manual,
+         'Подтверждено компетенций · '+pct(lessons.filter(l => skillStatus(l).mastered).length, lessons.length)]
+        .map(t => el('small',{key:t},t)));
+}
+
 const pct = (a, b) => b ? Math.round(a * 100 / b) + '%' : '—';
 const stat = (a) => pct(a.filter(i => i.ok).length, a.length);
 const list = (m) => lessons.filter(l => m < 0 || l.m === m);
@@ -53016,7 +53056,8 @@ function Quiz({ route }) {
     let [i, next] = state(0), [ans, put] = state({}), [flags, flag] = state({}), [rows, mark] = state([]), [done, finish] = state(false), [end] = state(() => Date.now() + 30000 * pool.length), [sec, tick] = state(30 * pool.length), lock = ref(false);
     let q = pool[i], a = ans[i] ?? (q?.type === 'input' ? '' : []), checked = !!rows[i], pick = v => put({ ...ans, [i]: v });
     function submit() { if (lock.current)
-        return; lock.current = true; let all = exam ? pool.map((x, j) => record(x, ans[j] ?? (x.type === 'input' ? '' : []))) : rows; mark(all); finish(true); s.sessions.unshift({ date: stamp(), mode: fast ? 'Блиц' : exam ? 'Экзамен' : 'Тренировка', rows: all }); save(); window.scrollTo(0, 0); }
+        return; lock.current = true; let all = exam ? pool.map((x, j) => record(x, ans[j] ?? (x.type === 'input' ? '' : []))) : rows; if (/^\d+$/.test(route)) creditTest(L[route], all, L[route].questions.length);
+        mark(all); finish(true); s.sessions.unshift({ date: stamp(), mode: fast ? 'Блиц' : exam ? 'Экзамен' : 'Тренировка', rows: all }); save(); window.scrollTo(0, 0); }
     effect(() => { if (!fast || done)
         return; let h = setInterval(() => tick(Math.ceil((end - Date.now()) / 1000)), 500); return () => clearInterval(h); }, [done]);
     effect(() => { if (fast && sec <= 0)
@@ -53083,22 +53124,43 @@ function Quiz({ route }) {
                 else
                     next(i + 1); window.scrollTo(0, 0); } }, i + 1 === pool.length ? 'Результаты' : 'Дальше')));
 }
-function statusOf(l) { return l.questions.some(q => last(q.id)?.ok === false || s.interval[q.id]?.date <= day()) ? 'Требует повторения' : completed(l.id) ? 'Освоено' : s.read[l.id] || l.questions.some(q => last(q.id)) || l.tasks.some(t => taskState(t.id) !== 'Не начато') ? 'Изучается' : 'Не изучено'; }
+const isManual = l => ['lesson','test'].includes(s.completions[l.id]);
+const needsReview = l => l.questions.some(q => last(q.id)?.ok === false || s.interval[q.id]?.date <= day());
+function statusOf(l) {
+    if (completed(l.id)) return isManual(l) ? 'Пройден вручную' : 'Пройден автоматически';
+    if (needsReview(l)) return 'Требует повторения';
+    return s.read[l.id] || l.questions.some(q => last(q.id)) || l.tasks.some(t => taskState(t.id) !== 'Не начато') || s.career?.log?.[l.id]?.first ? 'Изучается' : 'Не начат';
+}
+function lessonTitle(l) {
+    const done = completed(l.id), label = statusOf(l), review = needsReview(l);
+    return el(React.Fragment,null,l.title,' ',
+        el('small',{style:{color:done?'#16a34a':review?'#f97316':label==='Изучается'?'#d4a017':'#9098a5'}},
+            done?'✓ ':'● ',label,s.completions[l.id]==='test'?' (тест)':''),
+        done && review && el('small',{style:{color:'#f97316'}},' ● Требует повторения'));
+}
+function completionControls(l) {
+    return el('div',{className:'line flex-wrap mt-4'},
+        el('button',{disabled:completed(l.id),onClick:()=>setCompletion(l,'lesson')},'Отметить урок как пройденный'),
+        el('button',{disabled:['test','auto'].includes(s.completions[l.id]),onClick:()=>setCompletion(l,'test')},'Отметить тест как пройденный'),
+        el('button',{disabled:!completed(l.id),onClick:()=>setCompletion(l,null)},'Снять отметку о прохождении'));
+}
 function Analytics() { return React.createElement("details", { className: "mb-4" },
     React.createElement("summary", null, "\u041F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u043F\u043E \u0442\u0435\u043C\u0430\u043C"),
     mods.map((m, j) => { let pool = list(j); return React.createElement("details", { key: j },
         React.createElement("summary", null,
             m,
-            " \u00B7 \u043E\u0442\u043A\u0440\u044B\u0442\u043E ",
+                ' · пройдено ', moduleProgress(j), ' · открыто ',
             pool.filter(l => s.read[l.id]).length,
             "/",
             pool.length),
-        pool.map(l => { let a = s.answers.filter(r => Q[r.id].l === l.id), seen = l.questions.filter(q => last(q.id)), ok = seen.filter(q => last(q.id).ok), dueDate = seen.map(q => s.interval[q.id]?.date).filter(Boolean).sort()[0]; return React.createElement(Row, { key: l.id, title: l.title + ' · ' + statusOf(l), sub: 'Пройдено ' + seen.length + '/' + l.questions.length + ' · верно ' + ok.length + ' · ошибок ' + (seen.length - ok.length) + ' · точность ' + stat(a) + ' · задач ' + l.tasks.filter(t => solved(t.id)).length + '/' + l.tasks.length + ' · повтор ' + (dueDate || '—') + ' · ' + levels.map((v, i) => v + ' ' + stat(a.filter(r => Q[r.id].level === i))).join(' / '), action: () => go('2/' + l.id) }); })); })); }
+        pool.map(l => { let a = s.answers.filter(r => Q[r.id].l === l.id), seen = l.questions.filter(q => last(q.id)), ok = seen.filter(q => last(q.id).ok), dueDate = seen.map(q => s.interval[q.id]?.date).filter(Boolean).sort()[0]; return React.createElement(Row, { key: l.id, title: lessonTitle(l), sub: 'Пройдено ' + seen.length + '/' + l.questions.length + ' · верно ' + ok.length + ' · ошибок ' + (seen.length - ok.length) + ' · точность ' + stat(a) + ' · задач ' + l.tasks.filter(t => solved(t.id)).length + '/' + l.tasks.length + ' · повтор ' + (dueDate || '—') + ' · ' + levels.map((v, i) => v + ' ' + stat(a.filter(r => Q[r.id].level === i))).join(' / '), action: () => go('2/' + l.id) }); })); })); }
 function download(name, data) { let a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type: 'text/plain;charset=utf-8' })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1500); }
 function ensure(ok) { if (!ok)
     throw Error('Некорректный формат или повтор ID'); }
 const textValue = x => typeof x === 'string' && x.trim().length > 0;
 function validateProgress(x) {
+    ensure(x.lessonPass == null || Number.isInteger(x.lessonPass) && x.lessonPass >= 1 && x.lessonPass <= 100);
+    ensure(x.completions == null || typeof x.completions === 'object' && !Array.isArray(x.completions) && Object.entries(x.completions).every(([id,v]) => /^\d+$/.test(id) && L[id] && ['auto','legacy','lesson','test'].includes(v)));
     ensure(x.stars.every(v => { let [n, i] = v.split('/'); return n === '4' ? Q[i.slice(1)] : n === '3' ? T[i] : L[i]; }));
     ensure(x.reports.every(r => r.rows.every(t => typeof t.answer === 'string' && (J[t.jid] || L[t.id]?.interview.some(z => z.level === r.rank)))));
     ensure((x.sessions || []).every(a => a.rows.every(r => Q[r.id] && typeof r.answer === 'string')));
@@ -53373,7 +53435,7 @@ function Home() {
                         " \u0438\u0437 ",
                         pool.length,
                         " \u00B7 ",
-                        l.title),
+                        lessonTitle(l)),
                     React.createElement("button", { className: "primary", onClick: () => go('2/' + l.id) },
                         React.createElement(I, { n: 17, fill: true, z: 16 }),
                         s.read[l.id] ? 'Продолжить' : 'Начать урок'))),
@@ -53397,7 +53459,7 @@ function Home() {
                     React.createElement("h3", null, "\u041F\u043B\u0430\u043D \u043D\u0430 \u0441\u0435\u0433\u043E\u0434\u043D\u044F"),
                     React.createElement("button", { className: "link", onClick: () => go('1') }, "\u041A\u0430\u0440\u0442\u0430 \u043A\u0443\u0440\u0441\u0430")),
                 due().length > 0 && React.createElement(Row, { title: "\u0418\u043D\u0442\u0435\u0440\u0432\u0430\u043B\u044C\u043D\u043E\u0435 \u043F\u043E\u0432\u0442\u043E\u0440\u0435\u043D\u0438\u0435", sub: 'Вопросов на сегодня · ' + due().length, n: 21, action: () => go('4/due') }),
-                React.createElement(Row, { title: l.title, sub: s.read[l.id] ? 'Теория · просмотрено' : 'Теория · Java 21 / Spring Boot 3.x', n: 2, action: () => go('2/' + l.id) }),
+                React.createElement(Row, { title: lessonTitle(l), sub: s.read[l.id] ? 'Теория · просмотрено' : 'Теория · Java 21 / Spring Boot 3.x', n: 2, action: () => go('2/' + l.id) }),
                 React.createElement(Row, { title: 'Тест по теме «' + l.title + '»', sub: 'Верно · ' + l.questions.filter(q => last(q.id)?.ok).length + ' из ' + l.questions.length, n: 4, action: () => go('4/' + l.id) }),
                 l.tasks.map(t => React.createElement(Row, { key: t.id, title: t.title, sub: 'Практика · ' + t.lang.toUpperCase(), n: 3, action: () => go('3/' + t.id) }))),
             React.createElement("section", null,
@@ -53407,14 +53469,16 @@ function Home() {
                         React.createElement(I, { n: 9 }))),
                 React.createElement("h2", { className: "mt-4" }, pct(done, lessons.length)),
                 React.createElement(Bar, { a: done, b: lessons.length }),
-                ['Освоено тем', 'Верных ответов', 'Решено задач'].map((x, i) => React.createElement("div", { key: x, className: "line justify-between mt-4" },
+                progressSummary(false),
+                ['Пройдено уроков', 'Верных ответов', 'Решено задач'].map((x, i) => el('div', { key: x, className: 'line justify-between mt-4' },
                     React.createElement("small", null, x),
                     React.createElement("b", null, [done + ' / ' + lessons.length, stat(s.answers), new Set(s.reviews.filter(r => r.score >= 70).map(r => r.id)).size + ' / ' + tasks.length][i]))))),
         React.createElement("h3", { className: "mt-6 mb-4" }, "\u0427\u0442\u043E \u043F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C"),
-        React.createElement("div", { className: "panel" }, weak.length ? weak.slice(0, 3).map(q => React.createElement(Row, { key: q.id, title: L[q.l].title, sub: q.q, n: 7, action: () => go('4/q' + q.id) })) : React.createElement(Row, { title: "\u0414\u0438\u0430\u0433\u043D\u043E\u0441\u0442\u0438\u043A\u0430 \u0437\u043D\u0430\u043D\u0438\u0439", sub: "\u041F\u0440\u043E\u0439\u0434\u0438 \u0434\u0438\u0430\u0433\u043D\u043E\u0441\u0442\u0438\u043A\u0443 Java Core \u043E\u0442 Intermediate", n: 22, action: () => go('4/mix') })));
+        React.createElement("div", { className: "panel" }, weak.length ? weak.slice(0, 3).map(q => React.createElement(Row, { key: q.id, title: lessonTitle(L[q.l]), sub: q.q, n: 7, action: () => go('4/q' + q.id) })) : React.createElement(Row, { title: "\u0414\u0438\u0430\u0433\u043D\u043E\u0441\u0442\u0438\u043A\u0430 \u0437\u043D\u0430\u043D\u0438\u0439", sub: "\u041F\u0440\u043E\u0439\u0434\u0438 \u0434\u0438\u0430\u0433\u043D\u043E\u0441\u0442\u0438\u043A\u0443 Java Core \u043E\u0442 Intermediate", n: 22, action: () => go('4/mix') })));
 }
 function Catalog({ page }) {
-    let [m, set] = state(-1), [term, find] = state(''), [d, lev] = state(-1), practice = page === 3, match = x => x.toLowerCase().includes(term.trim().toLowerCase()), hit = (l, t) => match([mods[l.m], l.title, l.intro, t.title].join(' ')) && (d < 0 || t.difficulty === ['Easy', 'Medium', 'Hard'][d]), pool = list(m).filter(l => l.tasks.some(t => hit(l, t)));
+    const [filter, choose] = state(-1);
+    let [m, set] = state(-1), [term, find] = state(''), [d, lev] = state(-1), practice = page === 3, match = x => x.toLowerCase().includes(term.trim().toLowerCase()), hit = (l, t) => match([mods[l.m], l.title, l.intro, t.title].join(' ')) && (d < 0 || t.difficulty === ['Easy', 'Medium', 'Hard'][d]), pool = list(m).filter(l => (practice || filter < 0 || (filter === 2 ? needsReview(l) : completed(l.id) === (filter === 0))) && l.tasks.some(t => hit(l, t)));
     return React.createElement(React.Fragment, null,
         page === 4 && React.createElement(Builder, null),
         page === 1 && React.createElement("section", { className: "mb-4" },
@@ -53423,21 +53487,20 @@ function Catalog({ page }) {
             React.createElement("div", { className: "line flex-wrap" },
                 React.createElement("button", { onClick: () => go('4/mix') }, "\u0414\u0438\u0430\u0433\u043D\u043E\u0441\u0442\u0438\u043A\u0430 Core"),
                 React.createElement("button", { onClick: () => go('4/set' + shuffle(qs.filter(q => [1, 2].includes(L[q.l].m))).slice(0, 8).map(q => q.id).join(',')) }, "\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C \u041E\u041E\u041F \u0438 \u0430\u043B\u0433\u043E\u0440\u0438\u0442\u043C\u044B")),
-            React.createElement("p", null, "\u0414\u043B\u044F \u043E\u0441\u0432\u043E\u0435\u043D\u0438\u044F \u043D\u0443\u0436\u043D\u044B \u0432\u0435\u0440\u043D\u044B\u0435 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0435 \u043E\u0442\u0432\u0435\u0442\u044B \u043C\u0438\u043D\u0438\u043C\u0443\u043C \u043D\u0430 80% \u0432\u043E\u043F\u0440\u043E\u0441\u043E\u0432 \u0443\u0440\u043E\u043A\u0430 (\u043D\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u0448\u0435\u0441\u0442\u0438 \u0438\u043B\u0438 \u0432\u0435\u0441\u044C \u043A\u043E\u0440\u043E\u0442\u043A\u0438\u0439 \u0431\u0430\u043D\u043A) \u0438 \u043E\u0442 70 \u0431\u0430\u043B\u043B\u043E\u0432 \u0437\u0430 60% \u0437\u0430\u0434\u0430\u0447.")),
+            el('p',null,'Для завершения урока набери от '+s.lessonPass+'% в тесте по теме или отметь прохождение вручную. Компетенции проверяются отдельно.')),
         React.createElement("p", null, practice ? tasks.length + ' практических заданий' : lessons.length + ' уроков · ' + mods.length + ' модулей'),
         React.createElement("div", { className: "line flex-wrap mb-4" },
             React.createElement("input", { placeholder: "\u041F\u043E\u0438\u0441\u043A \u0442\u0435\u043C\u044B \u0438\u043B\u0438 \u0437\u0430\u0434\u0430\u0447\u0438", value: term, onChange: e => find(e.target.value) }),
             React.createElement(Select, { v: m, set: set, items: mods, all: "\u0412\u0441\u0435 \u043C\u043E\u0434\u0443\u043B\u0438" }),
+            !practice && el(Select,{v:filter,set:choose,all:'Все уроки',items:['Пройденные','Непройденные','Требуют повторения']}),
             practice && React.createElement(Select, { v: d, set: lev, items: ['Easy', 'Medium', 'Hard'], all: "\u0412\u0441\u0435 \u0443\u0440\u043E\u0432\u043D\u0438" })),
         !pool.length && React.createElement("p", null, "\u0421\u043E\u0432\u043F\u0430\u0434\u0435\u043D\u0438\u0439 \u043D\u0435\u0442. \u0418\u0437\u043C\u0435\u043D\u0438 \u0444\u0438\u043B\u044C\u0442\u0440\u044B."),
         mods.map((name, j) => { let ls = pool.filter(l => l.m === j); return ls.length > 0 && React.createElement("section", { key: j, className: "mb-4" },
             React.createElement("div", { className: "line justify-between" },
                 React.createElement("h3", null, name),
                 React.createElement("small", null,
-                    ls.filter(l => completed(l.id)).length,
-                    " / ",
-                    ls.length)),
-            ls.map(l => practice ? l.tasks.filter(t => hit(l, t)).map(t => React.createElement(Row, { key: t.id, n: solved(t.id) ? 13 : 3, title: t.title, sub: [t.difficulty, t.lang.toUpperCase(), taskState(t.id), l.title].join(' · '), action: () => go('3/' + t.id), end: React.createElement(Star, { id: '3/' + t.id }) })) : React.createElement(Row, { key: l.id, n: completed(l.id) ? 13 : page, title: l.title, sub: statusOf(l) + ' · вопросов ' + l.questions.length + ' · задач ' + l.tasks.length, action: () => go((page === 1 ? 2 : page) + '/' + l.id), end: React.createElement(Star, { id: '2/' + l.id }) }))); }));
+                    moduleProgress(j))),
+            ls.map(l => practice ? l.tasks.filter(t => hit(l, t)).map(t => React.createElement(Row, { key: t.id, n: solved(t.id) ? 13 : 3, title: t.title, sub: [t.difficulty, t.lang.toUpperCase(), taskState(t.id), l.title].join(' · '), action: () => go('3/' + t.id), end: React.createElement(Star, { id: '3/' + t.id }) })) : React.createElement(Row, { key: l.id, n: completed(l.id) ? 13 : page, title: lessonTitle(l), sub: 'вопросов ' + l.questions.length + ' · задач ' + l.tasks.length, action: () => go((page === 1 ? 2 : page) + '/' + l.id), end: React.createElement(Star, { id: '2/' + l.id }) }))); }));
 }
 function Blocks({ l }) {
     if (!l.blocks)
@@ -53501,7 +53564,8 @@ function Lesson({ l }) {
                 " \u00B7 Java 21 / ",
                 l.m === 6 ? "Spring Framework 6.2" : "Spring Boot 3.x"),
             React.createElement(Star, { id: '2/' + l.id })),
-        React.createElement("h2", null, l.title),
+        React.createElement("h2", null, lessonTitle(l)),
+        el('small',null,'Модуль · '+moduleProgress(l.m)+' · Проходной балл '+s.lessonPass+'%'), completionControls(l),
         React.createElement("button", { onClick: () => skillJump(l) },
             "P",
             priority(l),
@@ -53569,7 +53633,7 @@ function Practice({ t }) {
         React.createElement("small", null,
             "P",
             priority(l, t)),
-        React.createElement("button", { className: "link mt-2", onClick: () => go('2/' + l.id) }, l.title),
+        React.createElement("button", { className: "link mt-2", onClick: () => go('2/' + l.id) }, lessonTitle(l)),
         React.createElement("p", null, t.goal),
         React.createElement("ul", null, t.requirements.map(x => React.createElement("li", { key: x }, x))),
         React.createElement("p", null, t.limits),
@@ -53835,6 +53899,7 @@ function SkillTest({ l }) {
     function finish() {
         const rows = pool.map(q => ({ id: q.id, ok: grade(q, answers[q.id]) }));
         const result = { at: Date.now(), ids: rows.map(r => r.id), ok: rows.filter(r => r.ok).length, errors: rows.filter(r => !r.ok).map(r => r.id) };
+        creditTest(l, rows, pool.length);
         changeSkill(l, { [again ? 'again' : 'first']: result, used: { ...d.used, ...Object.fromEntries(rows.map(r => [r.id, true])) }, history: [...(d.history || []), result] });
         set([]);
     }
@@ -53866,7 +53931,7 @@ function SkillTest({ l }) {
             q.type === 'input' ? React.createElement("input", { value: a, onChange: e => put({ ...answers, [q.id]: e.target.value }) }) : q.order.map(j => React.createElement("button", { key: j, className: 'option ' + (a.includes(j) ? 'selected' : ''), onClick: () => put({ ...answers, [q.id]: q.type === 'multi' ? a.includes(j) ? a.filter(n => n !== j) : [...a, j] : [j] }) },
                 a.includes(j) ? '✓ ' : '',
                 q.options[j]))); }),
-        !!pool.length && React.createElement("button", { disabled: pool.some(q => !answers[q.id]?.length), onClick: finish }, "\u0421\u0434\u0430\u0442\u044C \u043A\u043E\u043D\u0442\u0440\u043E\u043B\u044C"),
+        !!pool.length && React.createElement("button", { disabled: pool.some(q => !answers[q.id]?.length || typeof answers[q.id] === 'string' && !answers[q.id].trim()), onClick: finish }, "\u0421\u0434\u0430\u0442\u044C \u043A\u043E\u043D\u0442\u0440\u043E\u043B\u044C"),
         React.createElement("p", null, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0434\u0430\u044E\u0442\u0441\u044F \u0435\u0449\u0451 \u043D\u0435 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u043D\u044B\u0435 \u0432 \u043A\u043E\u043D\u0442\u0440\u043E\u043B\u044F\u0445 \u0432\u043E\u043F\u0440\u043E\u0441\u044B. \u0412 \u043D\u0435\u0431\u043E\u043B\u044C\u0448\u043E\u043C \u0431\u0430\u043D\u043A\u0435 \u0432\u043E\u0437\u043C\u043E\u0436\u043D\u044B \u043F\u043E\u0432\u0442\u043E\u0440\u044B. \u0421\u0447\u0438\u0442\u0430\u0435\u0442\u0441\u044F \u0440\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442 \u043E\u0434\u043D\u043E\u0439 \u0441\u0434\u0430\u0447\u0438, \u0430 \u043D\u0435 \u0441\u0443\u043C\u043C\u0430 \u043F\u043E\u043F\u044B\u0442\u043E\u043A."));
 }
 function evidenceId(str) { let h = 2166136261; for (let x of str)
@@ -53932,7 +53997,7 @@ function SkillCard({ l }) {
             "P",
             priority(l),
             " \u00B7 ",
-            l.title),
+            lessonTitle(l)),
         React.createElement("p", null,
             mods[l.m],
             " \u00B7 ",
@@ -54013,7 +54078,7 @@ function CareerMap({ id }) {
             mods.map((name, m) => { let l = plan.find(l => l.m === m && !skillStatus(l).mastered); return l && React.createElement("button", { key: m, onClick: () => skillJump(l) }, name); }),
             next && React.createElement("p", null,
                 "\u0414\u0430\u043B\u044C\u0448\u0435 \u00B7 ",
-                React.createElement("button", { className: "primary", onClick: () => skillJump(next) }, next.title)),
+                React.createElement("button", { className: "primary", onClick: () => skillJump(next) }, lessonTitle(next))),
             React.createElement("p", null,
                 "P0 \u00B7 \u0431\u0430\u0437\u0430 Junior. P1 \u00B7 \u0436\u0435\u043B\u0430\u0442\u0435\u043B\u044C\u043D\u043E. P2 \u00B7 \u0434\u043E Middle. P3 \u00B7 \u0441\u043F\u0435\u0446\u0438\u0430\u043B\u0438\u0437\u0430\u0446\u0438\u044F. \u041F\u0443\u0442\u044C \u0441\u043E\u0434\u0435\u0440\u0436\u0438\u0442 ",
                 plan.length,
@@ -54037,7 +54102,7 @@ function CareerMap({ id }) {
                                 "P",
                                 priority(l),
                                 " \u00B7 ",
-                                l.title),
+                                lessonTitle(l)),
                             g.length > 0 && React.createElement("p", null,
                                 "\u041F\u0440\u043E\u0431\u0435\u043B \u00B7 ",
                                 g.join(', '))),
@@ -54104,7 +54169,7 @@ function JuniorBoard() {
                     "\u041E\u0441\u0442\u0430\u043B\u043E\u0441\u044C \u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u044B\u0445 \u00B7 ",
                     core.filter(l => !skillStatus(l).mastered).length),
                 core.filter(l => !skillStatus(l).mastered).map(l => React.createElement("button", { key: l.id, onClick: () => skillJump(l) },
-                    l.title,
+                    lessonTitle(l),
                     " \u00B7 ",
                     skillStatus(l).next))),
             React.createElement("details", null,
@@ -54112,13 +54177,13 @@ function JuniorBoard() {
                     "\u041E\u0448\u0438\u0431\u043A\u0438 \u0438 \u043F\u043E\u0432\u0442\u043E\u0440\u0435\u043D\u0438\u0435 \u00B7 ",
                     weak.length),
                 weak.map(l => React.createElement("button", { key: l.id, onClick: () => skillJump(l) },
-                    l.title,
+                    lessonTitle(l),
                     " \u00B7 ",
                     skillStatus(l).next))),
             React.createElement("details", null,
                 React.createElement("summary", null, "\u041A\u043E\u043D\u0442\u0440\u043E\u043B\u044C \u0438 \u043E\u0446\u0435\u043D\u043A\u0438 GPT"),
                 lessons.filter(l => skillData(l).first || skillData(l).review).map(l => { let d = skillData(l); return React.createElement("p", { key: l.id },
-                    l.title,
+                    lessonTitle(l),
                     " \u00B7 \u0442\u0435\u0441\u0442\u044B ",
                     d.history?.map(r => r.ok + '/' + r.ids.length).join(', ') || '—',
                     " \u00B7 \u043F\u0440\u0430\u043A\u0442\u0438\u043A\u0430 ",
@@ -54312,6 +54377,7 @@ function Projects() {
     });
 }
 function Stats() { let [active, show] = state(day()); return React.createElement(React.Fragment, null,
+        progressSummary(),
     React.createElement("section", null,
         React.createElement(Analytics, null),
         React.createElement("h3", null, "\u0410\u043A\u0442\u0438\u0432\u043D\u043E\u0441\u0442\u044C \u0437\u0430 12 \u043D\u0435\u0434\u0435\u043B\u044C"),
@@ -54359,6 +54425,7 @@ function Settings() { return React.createElement("section", null,
     React.createElement(Packs, null),
     React.createElement("h3", null, "\u041E\u0431\u0443\u0447\u0435\u043D\u0438\u0435"),
     React.createElement("p", null, "Java 21 \u00B7 Spring Boot 3.x \u00B7 PostgreSQL 17"),
+        el('p',null,el('label',null,'Проходной балл теста урока ',el('select',{value:s.lessonPass,onChange:e=>save({lessonPass:+e.target.value})},Array.from({length:100},(_,i)=>el('option',{key:i,value:i+1},(i+1)+'%'))))),
     React.createElement("label", null,
         "\u0415\u0436\u0435\u0434\u043D\u0435\u0432\u043D\u0430\u044F \u0446\u0435\u043B\u044C ",
         React.createElement("select", { value: s.goal, onChange: e => save({ goal: +e.target.value }) }, [1, 3, 5, 10, 15, 20, 30].map(x => React.createElement("option", { key: x, value: x }, x)))),
@@ -54380,6 +54447,7 @@ function Settings() { return React.createElement("section", null,
                     if (confirm('Заменить текущие данные?')) {
                         validateProgress(x);
                         s = migrate(x);
+                    upgradeProgress(s);
                         save();
                         notify('Прогресс восстановлен');
                     }
@@ -54392,9 +54460,9 @@ function Page({ p, r }) {
     if (!p)
         return React.createElement(Home, null);
     if (p === 4 && r)
-        return React.createElement(Quiz, { route: r });
+        return React.createElement(Quiz, { key:r, route: r });
     if (p === 2 && l)
-        return React.createElement(Lesson, { l: l });
+        return React.createElement(Lesson, { key:r, l: l });
     if (p === 3 && T[+r])
         return React.createElement(Practice, { key: [3, 6, 7].includes(L[T[+r].l].m) ? r : undefined, t: T[+r] });
     if (p <= 4)
@@ -54489,7 +54557,7 @@ function App() {
                         React.createElement(I, { n: 20 }))),
                 modal === 'search' ? React.createElement(React.Fragment, null,
                     React.createElement("input", { autoFocus: true, className: "w-full", placeholder: "\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u0442\u0435\u043C\u044B, \u0437\u0430\u0434\u0430\u0447\u0438 \u0438\u043B\u0438 \u0442\u0435\u0445\u043D\u043E\u043B\u043E\u0433\u0438\u0438", value: term, onChange: e => find(e.target.value) }),
-                    lessons.filter(l => [mods[l.m], l.title, l.how, ...l.tasks.map(t => t.title)].join(' ').toLowerCase().includes(term.toLowerCase())).map(l => React.createElement(Row, { key: l.id, title: l.title, sub: l.tasks.length + ' заданий', action: () => { dialog(''); go('2/' + l.id); }, end: React.createElement("div", { className: "line flex-wrap" }, l.tasks.filter(t => !term.trim() || [mods[l.m], l.title, l.how, t.title].join(' ').toLowerCase().includes(term.toLowerCase())).map(t => React.createElement("button", { key: t.id, onClick: () => { dialog(''); go('3/' + t.id); } }, t.title))) }))) : React.createElement("textarea", { readOnly: true, value: modal, onFocus: e => e.target.select() }))),
+                    lessons.filter(l => [mods[l.m], l.title, l.how, ...l.tasks.map(t => t.title)].join(' ').toLowerCase().includes(term.toLowerCase())).map(l => React.createElement(Row, { key: l.id, title: lessonTitle(l), sub: l.tasks.length + ' заданий', action: () => { dialog(''); go('2/' + l.id); }, end: React.createElement("div", { className: "line flex-wrap" }, l.tasks.filter(t => !term.trim() || [mods[l.m], l.title, l.how, t.title].join(' ').toLowerCase().includes(term.toLowerCase())).map(t => React.createElement("button", { key: t.id, onClick: () => { dialog(''); go('3/' + t.id); } }, t.title))) }))) : React.createElement("textarea", { readOnly: true, value: modal, onFocus: e => e.target.select() }))),
         msg && React.createElement("div", { role: "status" }, msg));
 }
 ReactDOM.render(React.createElement(App, null), document.getElementById('root'));
