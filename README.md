@@ -6,6 +6,7 @@
 ![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?logo=javascript&logoColor=black)
 ![React](https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black)
 ![Status](https://img.shields.io/badge/Status-Active%20Development-success)
+![Built with ChatGPT](https://img.shields.io/badge/Built%20with-ChatGPT-10A37F?logo=openai&logoColor=white)
 
 An interactive learning platform designed to help developers master Java Backend development, strengthen their technical skills, solve practical challenges, and prepare for Junior, Junior+, and Middle-level technical interviews.
 
